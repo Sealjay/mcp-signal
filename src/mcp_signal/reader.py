@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime
+from heapq import nlargest
 from pathlib import Path
 from typing import Any
 
 import sigexport.data
+from fastmcp.exceptions import ToolError
+from sigexport.models import Contact, RawMessage
 
 from .config import SignalConfig
 
@@ -103,12 +107,21 @@ class DesktopReader:
     def __init__(self, config: SignalConfig) -> None:
         self._config = config
 
+    @property
+    def database_available(self) -> bool:
+        return (self._config.source_dir / "sql" / "db.sqlite").is_file()
+
     def _fetch_data(
         self,
         *,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
     ) -> tuple[Any, Any, Any]:
+        if not self.database_available:
+            raise ToolError(
+                "Signal Desktop database (sql/db.sqlite) was not found. "
+                "Open Signal Desktop or set SIGNAL_DATA_DIR to its data directory."
+            )
         cursor = sigexport.data.get_signal_database(
             self._config.source_dir,
             password=self._config.signal_db_password,
@@ -265,26 +278,27 @@ class DesktopReader:
     ) -> list[dict[str, Any]]:
         convos, contacts, self_id, sid_lookup = self._prepare_fetch_data()
         query_lower = query.lower()
-        results: list[dict[str, Any]] = []
-        for chat_id, messages in convos.items():
-            contact = contacts.get(chat_id)
-            if not contact:
-                continue
-            name = contact.name or contact.number or "Unknown"
-            if chat_name is not None and name != chat_name:
-                continue
-            sorted_messages = sorted(messages, key=lambda message: message.get_ts(), reverse=True)
-            for message in sorted_messages:
-                raw = asdict(message)
-                body = raw.get("body", "") or ""
-                if query_lower in body.lower():
-                    results.append(_format_message(
-                        name, raw, self_id, contact, sid_lookup,
-                        source_dir=self._config.source_dir,
-                    ))
-                    if len(results) >= limit:
-                        return results
-        return results
+
+        def matches() -> Iterator[tuple[str, Contact, RawMessage]]:
+            for chat_id, messages in convos.items():
+                contact = contacts.get(chat_id)
+                if not contact:
+                    continue
+                name = contact.name or contact.number or "Unknown"
+                if chat_name is not None and name != chat_name:
+                    continue
+                for message in messages:
+                    if query_lower in (message.body or "").lower():
+                        yield name, contact, message
+
+        newest = nlargest(limit, matches(), key=lambda match: match[2].get_ts())
+        return [
+            _format_message(
+                name, asdict(message), self_id, contact, sid_lookup,
+                source_dir=self._config.source_dir,
+            )
+            for name, contact, message in newest
+        ]
 
     def find_direct_chat_matches(self, chat_name: str) -> list[dict[str, Any]]:
         target = chat_name.strip().casefold()

@@ -58,17 +58,16 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
 
         Returns boolean fields: source_dir_exists,
         signal_cli_available, signal_account_configured,
-        read_available, send_available. Read-only with no side
-        effects. Call this before read or send operations to verify
-        configuration; call pairing_status instead to check first-run
-        device-linking state.
+        read_available, send_available. Read availability checks for
+        the database file. Read-only with no side effects. Call this
+        before read or send operations to check configuration; call
+        pairing_status instead to check first-run device-linking state.
         """
-        source_dir_exists = cfg.source_dir.exists()
         return {
-            "source_dir_exists": source_dir_exists,
+            "source_dir_exists": cfg.source_dir.exists(),
             "signal_cli_available": cfg.signal_cli_available,
             "signal_account_configured": bool(cfg.signal_account),
-            "read_available": source_dir_exists,
+            "read_available": reader.database_available,
             "send_available": (
                 cfg.signal_cli_available and bool(cfg.signal_account)
             ),
