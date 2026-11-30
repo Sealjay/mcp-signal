@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -24,18 +25,8 @@ def _split_host_port(addr: str) -> tuple[str, int]:
 
 
 def _build_http_auth() -> AuthProvider | None:
-    """Return a fastmcp auth provider enforcing a shared bearer token.
-
-    When ``MCP_AUTH_TOKEN`` is set, requests to the streamable-HTTP MCP
-    endpoint must carry ``Authorization: Bearer <token>``; fastmcp's auth
-    pipeline only wraps that endpoint, so the ``/health`` probe (registered
-    separately via ``custom_route``) stays unauthenticated. This mirrors the
-    enforced-token posture of the other Den MCP sidecars (the daemon forwards
-    the token it resolves from ``auth_token: env:SIGNAL_MCP_TOKEN``). With no
-    token configured (local / stdio use) this returns None and no auth
-    applies.
-    """
-    token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    """Enforce the configured bearer token on the MCP route."""
+    token = os.environ.get("MCP_AUTH_TOKEN", "").strip().encode()
     if not token:
         return None
 
@@ -43,13 +34,22 @@ def _build_http_auth() -> AuthProvider | None:
 
     class _SharedTokenVerifier(TokenVerifier):
         async def verify_token(self, token_value: str) -> AccessToken | None:
-            if not hmac.compare_digest(token_value, token):
+            if not hmac.compare_digest(token_value.encode(), token):
                 return None
             return AccessToken(
                 token=token_value, client_id="den-daemon", scopes=[], expires_at=None
             )
 
     return _SharedTokenVerifier()
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _attach_health(mcp) -> None:
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser.add_argument(
         "--listen-addr",
         default=None,
-        help="HTTP bind address host:port (default 0.0.0.0:8765, env MCP_LISTEN_ADDR)",
+        help="HTTP bind address host:port (default 127.0.0.1:8765, env MCP_LISTEN_ADDR)",
     )
     subparsers.add_parser("smoke", help="Construct the server and exit")
 
@@ -91,23 +91,30 @@ def main(argv: list[str] | None = None) -> int:
         http_mode = getattr(args, "http", False) or bool(
             os.environ.get("MCP_LISTEN_ADDR")
         )
-        mcp = build_server()
         if http_mode:
             addr = (
                 getattr(args, "listen_addr", None)
                 or os.environ.get("MCP_LISTEN_ADDR")
-                or "0.0.0.0:8765"
+                or "127.0.0.1:8765"
             )
             host, port = _split_host_port(addr)
+            auth = _build_http_auth()
+            if auth is None and not _is_loopback(host):
+                parser.error("set MCP_AUTH_TOKEN to bind HTTP outside loopback")
+
+            mcp = build_server()
             _attach_health(mcp)
-            mcp.auth = _build_http_auth()
-            # transport="http" is fastmcp's streamable-HTTP listener served
-            # at /mcp, which the Den daemon's MCP connector dials over HTTPS.
-            # Stateless: no tool keeps per-session state, so legacy clients get
-            # no Mcp-Session-Id either, matching the 2026-07-28 spec.
-            mcp.run(transport="http", host=host, port=port, path="/mcp", stateless_http=True)
+            mcp.auth = auth
+            mcp.run(
+                transport="http",
+                host=host,
+                port=port,
+                path="/mcp",
+                stateless_http=True,
+                host_origin_protection=True,
+            )
         else:
-            mcp.run()
+            build_server().run()
         return 0
     parser.print_help(sys.stderr)
     return 2

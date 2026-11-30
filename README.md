@@ -40,8 +40,8 @@ echo 'SIGNAL_ACCOUNT="+441234567890"' > .env.local
 | `SIGNAL_DATA_DIR` | Override the Signal Desktop data directory |
 | `SIGNAL_DB_PASSWORD` / `SIGNAL_DB_KEY` | Password or raw key for an encrypted desktop DB |
 | `SIGNAL_JSONRPC_TIMEOUT_SECONDS` | `signal-cli` JSON-RPC timeout. Default 30, max 300 |
-| `MCP_AUTH_TOKEN` | Bearer token for HTTP mode (all routes except `/health`). Unset means no auth |
-| `MCP_LISTEN_ADDR` | `host:port` for HTTP mode; setting it enables HTTP mode. Default `0.0.0.0:8765` |
+| `MCP_AUTH_TOKEN` | Bearer token for `/mcp`. Required for non-loopback HTTP binds |
+| `MCP_LISTEN_ADDR` | `host:port` for HTTP mode; setting it enables HTTP mode. Default `127.0.0.1:8765` |
 
 Shell variables override `.env.local`. `.env.local` only loads `SIGNAL_*` keys, so set `MCP_*` in the shell.
 
@@ -58,10 +58,21 @@ uv run signal-mcp smoke
 ### HTTP mode (optional)
 
 ```bash
-uv run signal-mcp serve --http --listen-addr 0.0.0.0:8765
+uv run signal-mcp serve --http
 ```
 
 Streamable HTTP at `/mcp`. It is stateless (no `Mcp-Session-Id`, and `GET /mcp` returns 405 because there is no standalone SSE stream) and serves MCP 2026-07-28 as well as older revisions.
+
+Start HTTP with `--http` or set `MCP_LISTEN_ADDR`. When HTTP is enabled,
+`--listen-addr` takes precedence. Keep tokenless HTTP on your own machine.
+
+For a remote listener such as the Den sidecar, set `MCP_AUTH_TOKEN` in the
+server's environment, configure the client to send it as a bearer token, and
+use an HTTPS reverse proxy. Set `FASTMCP_HTTP_ALLOWED_HOSTS` to a JSON list of
+Host values the proxy forwards, for example `["signal.example.com"]`. For an
+approved browser client on a separate origin, add that origin to
+`FASTMCP_HTTP_ALLOWED_ORIGINS` as a JSON list. The health probe at `/health`
+needs an approved Host and works without a bearer token.
 
 ### OpenAI Secure MCP Tunnel (optional)
 
@@ -117,7 +128,7 @@ Prompts: `summarise_chat` and `discover_topics`.
 
 ## Privacy and limitations
 
-- No cloud relay; data stays on your machine. HTTP mode is opt-in, and bearer auth applies only when `MCP_AUTH_TOKEN` is set (the default bind is `0.0.0.0`).
+- Reads and sends run on your machine. HTTP is opt-in and defaults to loopback. Remote HTTP clients need a bearer token.
 - **Prompt injection:** this server has [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). A malicious incoming message could try to make an agent exfiltrate others, so review outbound actions before approving them.
 - Text-only sends; no real-time notifications; one account per instance.
 - Group sends need `signal-cli`; the desktop DB alone cannot address groups safely.
