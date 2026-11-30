@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from threading import Lock
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
@@ -12,7 +13,7 @@ from . import __version__
 from .config import SignalConfig, load_config
 from .link_manager import LinkManager
 from .reader import DesktopReader
-from .signal_cli import SignalCLIClient, SignalCLIError
+from .signal_cli import SignalCLIClient, SignalCLIError, validate_recipient
 
 _MAX_LIMIT = 200
 _MAX_OFFSET = 10_000
@@ -24,18 +25,23 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
     signal_cli = SignalCLIClient(cfg)
     link_manager = LinkManager(cfg)
 
-    _last_send_times: dict[str, float] = {}
-    _SEND_COOLDOWN_SECONDS = 1.0
+    send_lock = Lock()
+    send_window: deque[tuple[float, str, set[str]]] = deque()
 
-    # Global rate limit: at most _GLOBAL_SEND_BURST sends in _GLOBAL_SEND_WINDOW seconds.
-    _global_send_window: deque[float] = deque()
-    _GLOBAL_SEND_WINDOW = 60.0
-    _GLOBAL_SEND_BURST = 10
-
-    def _record_send(key: str) -> None:
-        now = time.monotonic()
-        _last_send_times[key] = now
-        _global_send_window.append(now)
+    def _reserve_send(target_type: str, recipients: set[str]) -> None:
+        with send_lock:
+            now = time.monotonic()
+            while send_window and now - send_window[0][0] >= 60:
+                send_window.popleft()
+            if any(
+                now - sent_at < 1 and target_type == prior_type and recipients & prior_recipients
+                for sent_at, prior_type, prior_recipients in send_window
+            ):
+                raise ToolError("Rate limit: please wait before sending to the same recipient")
+            if len(send_window) >= 10:
+                raise ToolError("Global rate limit reached: at most 10 messages per 60s window")
+            # Reserve before dispatch so concurrent or unacknowledged sends count.
+            send_window.append((now, target_type, recipients))
 
     mcp = FastMCP(
         "Signal MCP Server",
@@ -467,7 +473,7 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
             Field(
                 description=(
                     "Recipient phone number in E.164 format"
-                    " (e.g. '+441234567890'). Mutually exclusive"
+                    " (e.g. '+441234567890') or Signal service ID (ACI UUID). Mutually exclusive"
                     " with group_id and chat_name."
                 ),
             ),
@@ -497,16 +503,14 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
         """Send a text message via Signal to a direct recipient or
         group.
 
-        This is a write operation that delivers a real message through
-        signal-cli. Sends are not reversible from this server — Signal
-        supports user-initiated message deletion only via the official
-        clients. Exactly one of phone_number, group_id, or chat_name
-        must be supplied; providing zero or more than one raises an
-        error. Rate-limited to 1 message per recipient per second and
-        10 messages per 60-second window globally. Requires signal-cli
-        and SIGNAL_ACCOUNT to be configured — call get_status first to
-        verify send_available is true. Returns target_type, target
-        identifier, and timestamp on success.
+        This write operation submits a real message through signal-cli.
+        Exactly one of phone_number, group_id, or chat_name is required.
+        Use an explicit number, service ID or group ID when the name cannot
+        be verified. Dispatch attempts are limited to one per destination
+        per second and ten per minute per server instance. Requires signal-cli
+        and SIGNAL_ACCOUNT. Returns target_type, target, timestamp and send_status.
+        A submitted status acknowledges submission. Check Signal for delivery
+        or before retrying a partial or unknown outcome.
         """
         provided = [
             value is not None and value != ""
@@ -518,98 +522,56 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
                 " group_id, or chat_name"
             )
 
-        target_key = phone_number or group_id or chat_name or ""
-        now = time.monotonic()
-
-        # Per-recipient cooldown
-        last = _last_send_times.get(target_key, 0.0)
-        if now - last < _SEND_COOLDOWN_SECONDS:
-            raise ToolError(
-                "Rate limit: please wait before sending another"
-                " message to the same recipient"
-            )
-
-        # Global burst limit
-        while (
-            _global_send_window
-            and _global_send_window[0] < now - _GLOBAL_SEND_WINDOW
-        ):
-            _global_send_window.popleft()
-        if len(_global_send_window) >= _GLOBAL_SEND_BURST:
-            raise ToolError(
-                f"Global rate limit reached: at most"
-                f" {_GLOBAL_SEND_BURST} messages"
-                f" per {int(_GLOBAL_SEND_WINDOW)}s window"
-            )
-
         if phone_number:
-            result = signal_cli.send_direct_message(
-                phone_number, message
-            )
-            _record_send(target_key)
-            return result
+            validate_recipient(phone_number)
+            _reserve_send("direct", {phone_number.lower()})
+            return signal_cli.send_direct_message(phone_number, message)
         if group_id:
-            result = signal_cli.send_group_message(
-                group_id, message
-            )
-            _record_send(target_key)
-            return result
+            _reserve_send("group", {group_id})
+            return signal_cli.send_group_message(group_id, message)
         assert chat_name is not None
 
-        direct_matches = reader.find_direct_chat_matches(chat_name)
+        try:
+            direct_matches = reader.find_direct_chat_matches(chat_name)
+        except Exception as exc:
+            raise ToolError(
+                "Could not verify the chat name in Signal Desktop. "
+                "Specify an explicit phone number, service ID or group ID."
+            ) from exc
         try:
             group_matches = signal_cli.find_group_matches(chat_name)
-        except SignalCLIError:
-            # listGroups failing must not block a direct send; with no
-            # direct match there is nothing else to try, so surface it.
-            if not direct_matches:
-                raise
-            group_matches = []
+        except SignalCLIError as exc:
+            raise ToolError(
+                "Could not verify the chat name against Signal groups. "
+                "Specify an explicit phone number, service ID or group ID."
+            ) from exc
 
-        if direct_matches and group_matches:
+        matches = len(direct_matches) + len(group_matches)
+        if matches > 1:
             raise ToolError(
-                "Ambiguous chat name; specify phone_number"
-                " or group_id explicitly"
+                "Ambiguous chat name. Specify an explicit phone number, service ID or group ID."
             )
-        if len(direct_matches) > 1:
-            raise ToolError(
-                "Multiple direct chats matched;"
-                " specify phone_number explicitly"
-            )
-        if len(group_matches) > 1:
-            raise ToolError(
-                "Multiple groups matched;"
-                " specify group_id explicitly"
-            )
-        if len(direct_matches) == 1:
-            # Contacts who hide their number have no e164 in Signal
-            # Desktop; signal-cli accepts their ACI service ID instead.
-            recipient = direct_matches[0].get("number") or direct_matches[0].get(
-                "service_id"
-            )
+        if not matches:
+            raise ToolError("No matching chat was found")
+
+        if direct_matches:
+            phone = direct_matches[0].get("number")
+            service_id = direct_matches[0].get("service_id")
+            recipient = phone or service_id
             if not recipient:
-                raise ToolError(
-                    "Matched chat has no phone number or service ID"
-                    " available for sending"
-                )
+                raise ToolError("Matched chat has no phone number or service ID")
+            validate_recipient(recipient)
+            _reserve_send("direct", {value.lower() for value in (phone, service_id) if value})
             result = signal_cli.send_direct_message(recipient, message)
-            result["resolved_name"] = chat_name
-            _record_send(target_key)
-            return result
-        if len(group_matches) == 1:
+        else:
             resolved_group_id = group_matches[0].get("group_id")
-            if not resolved_group_id:
-                raise ToolError(
-                    "Matched group has no group_id"
-                    " available for sending"
-                )
-            result = signal_cli.send_group_message(
-                resolved_group_id, message
-            )
-            result["resolved_name"] = chat_name
-            _record_send(target_key)
-            return result
-        raise ToolError("No matching chat was found")
+            if not isinstance(resolved_group_id, str) or not resolved_group_id:
+                raise ToolError("Matched group has no group_id available for sending")
+            _reserve_send("group", {resolved_group_id})
+            result = signal_cli.send_group_message(resolved_group_id, message)
+
+        result["resolved_name"] = chat_name
+        return result
 
     @mcp.prompt
     def summarise_chat(chat_name: str, limit: int = 50) -> str:
