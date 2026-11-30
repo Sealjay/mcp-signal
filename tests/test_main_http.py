@@ -24,6 +24,17 @@ class _FakeServer:
         self.run_kwargs = kwargs
 
 
+@pytest.mark.parametrize("args", [[], ["serve"]])
+def test_stdio_ignores_fastmcp_transport_default(monkeypatch, args) -> None:
+    fake = _FakeServer()
+    monkeypatch.setattr(main_mod, "build_server", lambda: fake)
+    monkeypatch.setattr(settings, "transport", "http")
+    monkeypatch.delenv("MCP_LISTEN_ADDR", raising=False)
+
+    assert main_mod.main(args) == 0
+    assert fake.run_kwargs == {"transport": "stdio"}
+
+
 def test_http_serve_is_stateless(monkeypatch) -> None:
     fake = _FakeServer()
     monkeypatch.setattr(main_mod, "build_server", lambda: fake)

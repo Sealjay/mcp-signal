@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
                 host_origin_protection=True,
             )
         else:
-            build_server().run()
+            build_server().run(transport="stdio")
         return 0
     parser.print_help(sys.stderr)
     return 2
