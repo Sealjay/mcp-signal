@@ -33,6 +33,10 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 Popen = Callable[..., subprocess.Popen[str]]
 
 
+def _redact_link_uris(text: str) -> str:
+    return _LINK_URI_RE.sub("[pairing link redacted]", text)
+
+
 def _error_state(detail: str) -> dict[str, Any]:
     return {"type": "setup_state", "state": "error", "detail": detail}
 
@@ -106,8 +110,9 @@ class LinkManager:
             self._start_link_thread()
             return snapshot.to_dict()
         except Exception as exc:  # never raise out of the handler
-            _log.debug("pairing_status failed: %s", exc)
-            return _error_state(str(exc) or "unexpected error during Signal pairing")
+            detail = _redact_link_uris(str(exc)) or "unexpected error during Signal pairing"
+            _log.debug("pairing_status failed: %s", detail)
+            return _error_state(detail)
 
     def _check_already_linked(self) -> str | None:
         """Return the linked account label, or None if no account is linked."""
@@ -120,7 +125,7 @@ class LinkManager:
                 check=False,
             )
         except (subprocess.SubprocessError, OSError) as exc:
-            _log.debug("listAccounts probe failed: %s", exc)
+            _log.debug("listAccounts probe failed: %s", _redact_link_uris(str(exc)))
             return None
         if proc.returncode != 0:
             return None
@@ -154,12 +159,10 @@ class LinkManager:
                 text=True,
             )
         except Exception as exc:
-            _log.warning("failed to start Signal device link: %s", exc)
+            detail = _redact_link_uris(str(exc)) or "could not start Signal device link"
+            _log.warning("failed to start Signal device link: %s", detail)
             with self._lock:
-                self._snapshot = _LinkSnapshot(
-                    state="error",
-                    detail=str(exc) or "could not start Signal device link",
-                )
+                self._snapshot = _LinkSnapshot(state="error", detail=detail)
                 self._link_in_progress = False
             return
 
@@ -170,7 +173,7 @@ class LinkManager:
                 for raw_line in proc.stdout:
                     stripped = raw_line.strip()
                     if stripped:
-                        recent_lines.append(stripped)
+                        recent_lines.append(_redact_link_uris(stripped))
                     uri = self._read_link_uri(raw_line)
                     if uri is None:
                         continue
@@ -183,11 +186,10 @@ class LinkManager:
                         )
             returncode = proc.wait()
         except Exception as exc:
-            _log.warning("Signal device link reading failed: %s", exc)
+            detail = _redact_link_uris(str(exc)) or "Signal device link failed"
+            _log.warning("Signal device link reading failed: %s", detail)
             with self._lock:
-                self._snapshot = _LinkSnapshot(
-                    state="error", detail=str(exc) or "Signal device link failed"
-                )
+                self._snapshot = _LinkSnapshot(state="error", detail=detail)
                 self._link_in_progress = False
             return
 

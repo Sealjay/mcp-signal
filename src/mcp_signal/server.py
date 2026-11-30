@@ -17,6 +17,7 @@ from .signal_cli import SignalCLIClient, SignalCLIError, validate_recipient
 
 _MAX_LIMIT = 200
 _MAX_OFFSET = 10_000
+_MAX_ENCRYPTED_ATTACHMENT_BYTES = 128 * 1024 * 1024
 
 
 def build_server(config: SignalConfig | None = None) -> FastMCP:
@@ -386,36 +387,57 @@ def build_server(config: SignalConfig | None = None) -> FastMCP:
         temporary directory (the temp file is not auto-cleaned).
         Returns the absolute path to the decrypted file as a string
         on success, or a string starting with 'Error:' on failure
-        (missing file, wrong key length, or HMAC mismatch). Use this
-        after reading messages that contain attachments.
+        (unavailable file, invalid key or HMAC mismatch). Reads only
+        regular files in the Signal attachment store, up to 128 MiB
+        of encrypted data. Use after reading attachment metadata.
         """
         import base64
         import hashlib
         import hmac as hmac_mod
+        import os
+        import stat
         import tempfile
         from pathlib import Path
 
-        src_path = Path(encrypted_path)
-        if not src_path.exists():
-            return f"Error: attachment not found at {encrypted_path}"
-
-        key_bytes = base64.b64decode(local_key)
+        try:
+            key_bytes = base64.b64decode(local_key, validate=True)
+        except ValueError:
+            return "Error: expected a base64-encoded key"
         if len(key_bytes) != 64:
-            return (
-                f"Error: expected 64-byte key, got {len(key_bytes)}"
-            )
+            return f"Error: expected 64-byte key, got {len(key_bytes)}"
+
+        try:
+            root = (cfg.source_dir / "attachments.noindex").resolve()
+            src_path = Path(encrypted_path).resolve()
+            if not src_path.is_relative_to(root):
+                return "Error: attachment path is outside the Signal attachment store"
+            if not src_path.is_file():
+                return "Error: attachment is unavailable or is not a regular file"
+
+            # The open descriptor remains authoritative if the file changes after resolution.
+            flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with open(src_path, "rb", opener=lambda path, mode: os.open(path, mode | flags)) as src:
+                info = os.fstat(src.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return "Error: attachment is unavailable or is not a regular file"
+                if info.st_size > _MAX_ENCRYPTED_ATTACHMENT_BYTES:
+                    return "Error: encrypted attachment exceeds the 128 MiB limit"
+                data = memoryview(src.read(info.st_size + 1))
+        except (OSError, RuntimeError, ValueError):
+            return "Error: attachment is unavailable or is not a regular file"
+
+        if len(data) != info.st_size:
+            return "Error: encrypted attachment changed while reading"
+        if len(data) < 64 or (len(data) - 48) % 16:
+            return "Error: invalid encrypted attachment format"
 
         cipher_key = key_bytes[:32]
         mac_key = key_bytes[32:]
-
-        data = src_path.read_bytes()
         iv = data[:16]
         their_mac = data[-32:]
         ciphertext = data[16:-32]
 
-        our_mac = hmac_mod.new(
-            mac_key, iv + ciphertext, hashlib.sha256
-        ).digest()
+        our_mac = hmac_mod.new(mac_key, data[:-32], hashlib.sha256).digest()
         if not hmac_mod.compare_digest(our_mac, their_mac):
             return "Error: HMAC verification failed"
 

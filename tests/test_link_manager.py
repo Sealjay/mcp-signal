@@ -94,3 +94,26 @@ def test_pairing_status_captures_uri_into_awaiting_qr():
         }
     finally:
         release.set()
+
+
+def test_failed_link_keeps_pairing_uris_out_of_diagnostics(caplog):
+    release = threading.Event()
+    release.set()
+
+    class FailedLink(_FakeLinkProc):
+        def wait(self) -> int:
+            return 1
+
+    old_uri = "tsdevice:/?uuid=legacy"
+    proc = FailedLink([f"{_LINK_URI} {old_uri}\n", "Scan timed out\n"], release)
+    manager = LinkManager(make_config(), popen=lambda *args, **kwargs: proc)
+    manager._run_link_background()
+
+    snapshot = manager._snapshot.to_dict()
+    assert snapshot["state"] == "error"
+    assert "Scan timed out" in snapshot["detail"]
+    assert "qr_payload" not in snapshot
+    assert "Scan timed out" in caplog.text
+    for uri in (_LINK_URI, old_uri):
+        assert uri not in snapshot["detail"]
+        assert uri not in caplog.text
