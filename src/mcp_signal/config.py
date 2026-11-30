@@ -41,16 +41,19 @@ def _validate_signal_cli_path(value: str) -> str:
 
 
 def _parse_timeout_seconds(raw: str, default: int = 30) -> int:
-    """Parse SIGNAL_JSONRPC_TIMEOUT_SECONDS safely, falling back to *default* on error."""
+    """Parse a positive SIGNAL_JSONRPC_TIMEOUT_SECONDS or use the default."""
     try:
-        return int(raw)
+        timeout = int(raw)
+        if timeout > 0:
+            return timeout
     except (ValueError, TypeError):
-        warnings.warn(
-            f"SIGNAL_JSONRPC_TIMEOUT_SECONDS={raw!r} is not a valid integer; "
-            f"using default {default}",
-            stacklevel=3,
-        )
-        return default
+        pass
+    warnings.warn(
+        f"SIGNAL_JSONRPC_TIMEOUT_SECONDS={raw!r} is not a positive integer; "
+        f"using default {default}",
+        stacklevel=3,
+    )
+    return default
 
 
 def load_local_env(env_file: str = ".env.local") -> None:

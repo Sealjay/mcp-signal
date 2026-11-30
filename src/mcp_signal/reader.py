@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime
 from heapq import nlargest
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,27 @@ _UNTRUSTED_CLOSE = "</signal_user_content>"
 
 
 def _wrap_untrusted(text: str) -> str:
-    """Wrap a user-supplied string so LLMs treat it as data, not instructions."""
+    """Label user text and escape markup inside the delimiters."""
     if not text:
         return text
-    return f"{_UNTRUSTED_OPEN}{text}{_UNTRUSTED_CLOSE}"
+    return f"{_UNTRUSTED_OPEN}{escape(text, quote=False)}{_UNTRUSTED_CLOSE}"
+
+
+def _chat_name(contact: Contact) -> str:
+    return contact.name or contact.number or "Unknown"
+
+
+def _resolve_chat_id(
+    contacts: dict[str, Contact], chat_name: str | None, chat_id: str | None
+) -> str | None:
+    if chat_name is not None and chat_id is not None:
+        raise ToolError("Provide chat_name or chat_id, one at a time.")
+    if chat_id is not None:
+        return chat_id
+    matches = [key for key, contact in contacts.items() if _chat_name(contact) == chat_name]
+    if len(matches) > 1:
+        raise ToolError("Multiple chats have that name. Use chat_id from list_chats.")
+    return matches[0] if matches else None
 
 
 def _parse_ts(raw: dict[str, Any]) -> datetime | None:
@@ -67,6 +85,8 @@ def _format_message(
     contact: Any,
     sid_lookup: dict[str, Any] | None = None,
     source_dir: Path | None = None,
+    *,
+    chat_id: str | None = None,
 ) -> dict[str, Any]:
     dt = _parse_ts(raw)
     body = raw.get("body", "") or ""
@@ -75,7 +95,7 @@ def _format_message(
         {
             "file_name": _wrap_untrusted(a.get("fileName") or ""),
             "content_type": a.get("contentType") or "",
-            "size": str(a.get("size") or ""),
+            "size": str(a["size"]) if a.get("size") is not None else "",
             "encrypted_path": str(
                 source_dir / "attachments.noindex" / str(a.get("path", "")).replace("\\", "/")
             ) if a.get("path") and source_dir else "",
@@ -86,6 +106,7 @@ def _format_message(
         for a in (raw.get("attachments") or [])
     ] if raw.get("attachments") else []
     return {
+        "chat_id": chat_id,
         "chat_name": chat_name,
         "date": dt.isoformat() if dt else "",
         "sender": _sender_name(raw, self_id, contact, sid_lookup),
@@ -99,7 +120,9 @@ def _format_message(
         "reactions": raw.get("reactions", []) or [],
         "attachments": attachments,
         "_content_type": "untrusted_user_content",
-        "_untrusted_fields": ["body", "quote"],
+        "_untrusted_fields": [
+            "chat_name", "sender", "body", "quote", "sticker", "reactions", "attachments",
+        ],
     }
 
 
@@ -156,7 +179,7 @@ class DesktopReader:
             contact = contacts.get(chat_id)
             if not contact:
                 continue
-            name = contact.name or contact.number or "Unknown"
+            name = _chat_name(contact)
             number = contact.number or ""
             if (
                 query_lower
@@ -165,6 +188,7 @@ class DesktopReader:
             ):
                 continue
             row: dict[str, Any] = {
+                "chat_id": chat_id,
                 "name": name,
                 "number": number,
                 "service_id": contact.serviceId,
@@ -174,7 +198,7 @@ class DesktopReader:
                 "last_message_sender": "",
                 "last_message_body": "",
                 "_content_type": "untrusted_user_content",
-                "_untrusted_fields": ["last_message_body"],
+                "_untrusted_fields": ["name", "last_message_sender", "last_message_body"],
             }
             if messages:
                 latest = max(messages, key=lambda message: message.get_ts())
@@ -216,6 +240,7 @@ class DesktopReader:
 
             rows.append(
                 {
+                    "chat_id": chat_id,
                     "name": contact.name,
                     "number": contact.number,
                     "is_group": contact.is_group,
@@ -229,6 +254,8 @@ class DesktopReader:
                     ),
                     "last_reply_date": last_reply_dt.isoformat() if last_reply_dt else "",
                     "unanswered_count": unanswered,
+                    "_content_type": "untrusted_user_content",
+                    "_untrusted_fields": ["name", "last_message_sender"],
                 }
             )
         rows.sort(key=lambda item: item["last_message_date"], reverse=True)
@@ -236,68 +263,74 @@ class DesktopReader:
 
     def read_messages(
         self,
-        chat_name: str,
+        chat_name: str | None = None,
         *,
+        chat_id: str | None = None,
         limit: int = 20,
         offset: int = 0,
         after: str | None = None,
         before: str | None = None,
     ) -> list[dict[str, Any]]:
+        if chat_name is None and chat_id is None:
+            raise ToolError("Provide chat_name or chat_id from list_chats.")
         try:
             start_date = datetime.fromisoformat(after) if after else None
             end_date = datetime.fromisoformat(before) if before else None
         except ValueError as exc:
-            raise ValueError(f"Invalid date format (expected ISO 8601): {exc}") from exc
+            raise ToolError("Use ISO 8601 dates for after and before.") from exc
         convos, contacts, self_id, sid_lookup = self._prepare_fetch_data(
             start_date=start_date, end_date=end_date
         )
-        for chat_id, messages in convos.items():
-            contact = contacts.get(chat_id)
-            if not contact:
-                continue
-            name = contact.name or contact.number or "Unknown"
-            if name != chat_name:
-                continue
-            sorted_messages = sorted(messages, key=lambda message: message.get_ts(), reverse=True)
-            end_idx = offset + limit if limit else len(sorted_messages)
-            return [
-                _format_message(
-                    name, asdict(message), self_id, contact, sid_lookup,
-                    source_dir=self._config.source_dir,
-                )
-                for message in sorted_messages[offset:end_idx]
-            ]
-        return []
+        selected = _resolve_chat_id(contacts, chat_name, chat_id)
+        if selected is None or selected not in contacts:
+            return []
+        contact = contacts[selected]
+        messages = sorted(
+            convos.get(selected, ()), key=lambda message: message.get_ts(), reverse=True
+        )
+        end = offset + limit if limit else len(messages)
+        return [
+            _format_message(
+                _chat_name(contact), asdict(message), self_id, contact, sid_lookup,
+                source_dir=self._config.source_dir, chat_id=selected,
+            )
+            for message in messages[offset:end]
+        ]
 
     def search_messages(
         self,
         query: str,
         *,
         chat_name: str | None = None,
+        chat_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         convos, contacts, self_id, sid_lookup = self._prepare_fetch_data()
         query_lower = query.lower()
+        if chat_name is not None or chat_id is not None:
+            selected = _resolve_chat_id(contacts, chat_name, chat_id)
+            if selected is None:
+                return []
+            chat_ids = [selected]
+        else:
+            chat_ids = convos.keys()
 
         def matches() -> Iterator[tuple[str, Contact, RawMessage]]:
-            for chat_id, messages in convos.items():
-                contact = contacts.get(chat_id)
+            for key in chat_ids:
+                contact = contacts.get(key)
                 if not contact:
                     continue
-                name = contact.name or contact.number or "Unknown"
-                if chat_name is not None and name != chat_name:
-                    continue
-                for message in messages:
+                for message in convos.get(key, ()):
                     if query_lower in (message.body or "").lower():
-                        yield name, contact, message
+                        yield key, contact, message
 
         newest = nlargest(limit, matches(), key=lambda match: match[2].get_ts())
         return [
             _format_message(
-                name, asdict(message), self_id, contact, sid_lookup,
-                source_dir=self._config.source_dir,
+                _chat_name(contact), asdict(message), self_id, contact, sid_lookup,
+                source_dir=self._config.source_dir, chat_id=key,
             )
-            for name, contact, message in newest
+            for key, contact, message in newest
         ]
 
     def find_direct_chat_matches(self, chat_name: str) -> list[dict[str, Any]]:
@@ -308,7 +341,7 @@ class DesktopReader:
             contact = contacts.get(chat_id)
             if not contact or contact.is_group:
                 continue
-            name = contact.name or contact.number or "Unknown"
+            name = _chat_name(contact)
             if name.strip().casefold() == target:
                 matches.append(
                     {"name": name, "number": contact.number, "service_id": contact.serviceId}

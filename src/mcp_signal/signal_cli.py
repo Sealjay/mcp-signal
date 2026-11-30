@@ -70,7 +70,13 @@ class SignalCLIClient:
             request["params"] = params
         try:
             proc = self._runner(
-                [self._config.signal_cli_path, "-a", self._config.signal_account, "jsonRpc"],
+                [
+                    self._config.signal_cli_path,
+                    "-a",
+                    self._config.signal_account,
+                    "jsonRpc",
+                    "--receive-mode=manual",
+                ],
                 input=json.dumps(request) + "\n",
                 capture_output=True,
                 text=True,
@@ -143,6 +149,8 @@ class SignalCLIClient:
                     "admins": group.get("admins") or [],
                     "is_member": group.get("isMember", True),
                     "is_blocked": group.get("isBlocked", False),
+                    "_content_type": "untrusted_user_content",
+                    "_untrusted_fields": ["name", "description"],
                 }
             )
         rows.sort(key=lambda item: item["name"].lower())

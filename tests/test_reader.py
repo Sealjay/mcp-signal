@@ -150,6 +150,35 @@ def test_readiness_and_missing_database_error(tmp_path, _patched_fetch):
     fetch.assert_not_called()
 
 
+@pytest.mark.usefixtures("reader")
+def test_duplicate_names_require_chat_id_through_mcp(tmp_path, _patched_fetch):
+    fetch, _ = _patched_fetch
+    convos, contacts, self_contact = fake_fetch_data()
+    contacts["chat-group"].name = "Alice"
+    fetch.side_effect = None
+    fetch.return_value = convos, contacts, self_contact
+
+    async def check():
+        async with Client(build_server(make_config(source_dir=tmp_path))) as client:
+            chats = (await client.call_tool("list_chats")).data
+            assert {row["chat_id"] for row in chats if row["name"] == "Alice"} == {
+                "chat-direct", "chat-group",
+            }
+            for tool, extra in (("read_messages", {}), ("search_messages", {"query": "meet"})):
+                with pytest.raises(ToolError, match="Multiple chats.*chat_id"):
+                    await client.call_tool(tool, {"chat_name": "Alice", **extra})
+                result = (await client.call_tool(tool, {"chat_id": "chat-group", **extra})).data
+                assert [row["chat_id"] for row in result] == ["chat-group"]
+                assert "Meet at 7" in result[0]["body"]
+
+    asyncio.run(check())
+
+
+def test_invalid_date_filter_is_actionable(reader):
+    with pytest.raises(ToolError, match="Use ISO 8601"):
+        reader.read_messages("Alice", after="not a date")
+
+
 def test_find_direct_chat_matches_only_directs(reader):
     matches = reader.find_direct_chat_matches("Alice")
     assert len(matches) == 1
@@ -170,6 +199,13 @@ def test_wrap_untrusted_wraps_non_empty():
     assert result == f"{_UNTRUSTED_OPEN}Hello world{_UNTRUSTED_CLOSE}"
 
 
+def test_wrap_untrusted_escapes_literal_delimiters():
+    wrapped = _wrap_untrusted(f"Use {_UNTRUSTED_OPEN} tags & examples")
+    assert wrapped.count(_UNTRUSTED_OPEN) == 1
+    assert wrapped.count(_UNTRUSTED_CLOSE) == 1
+    assert "&lt;signal_user_content&gt; tags &amp; examples" in wrapped
+
+
 def test_wrap_untrusted_leaves_empty_unchanged():
     assert _wrap_untrusted("") == ""
 
@@ -186,7 +222,7 @@ def test_read_messages_body_is_wrapped(reader):
 def test_read_messages_has_untrusted_fields_metadata(reader):
     msgs = reader.read_messages("Alice")
     assert msgs[0]["_content_type"] == "untrusted_user_content"
-    assert "body" in msgs[0]["_untrusted_fields"]
+    assert {"body", "chat_name", "sender", "attachments"} <= set(msgs[0]["_untrusted_fields"])
 
 
 def test_search_messages_body_is_wrapped(reader):

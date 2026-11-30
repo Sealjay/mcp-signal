@@ -10,7 +10,8 @@ from mcp_signal.signal_cli import SignalCLIClient, SignalCLIError, _redact_stder
 
 
 def runner_success(command, *, input, capture_output, text, timeout, check):
-    del command, capture_output, text, timeout, check
+    del capture_output, text, timeout, check
+    assert command == ["/bin/echo", "-a", "+44123", "jsonRpc", "--receive-mode=manual"]
     request = json.loads(input.strip())
     if request["method"] == "listGroups":
         payload = {
@@ -35,6 +36,8 @@ def test_list_groups_filters_by_query():
             "admins": [],
             "is_member": True,
             "is_blocked": False,
+            "_content_type": "untrusted_user_content",
+            "_untrusted_fields": ["name", "description"],
         }
     ]
 
