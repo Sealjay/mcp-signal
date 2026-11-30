@@ -19,10 +19,9 @@ the full checklist, tags, pushes, and creates a GitHub release.
    - `uv run ruff check .` must pass
    - `uv run pytest` must pass
 
-4. **Version bump**: update the version string in both
-   `pyproject.toml` (the `version` field under `[project]`) and
-   `src/mcp_signal/server.py` (the `version=` argument to `FastMCP`),
-   then commit with message `chore: bump version to <MAJOR>.<MINOR>.<PATCH>`.
+4. **Version bump**: update `project.version` in `pyproject.toml` and `__version__` in
+   `src/mcp_signal/__init__.py`, then run `uv lock`. Commit all three files with
+   the message `chore: bump version to <MAJOR>.<MINOR>.<PATCH>`.
 
 5. **Tag and release**:
    - `git tag v<MAJOR>.<MINOR>.<PATCH>`

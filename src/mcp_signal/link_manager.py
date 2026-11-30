@@ -18,12 +18,12 @@ _log = logging.getLogger(__name__)
 # `sgnl://linkdevice?...` and the older `tsdevice:/?...`. Match either so a
 # version bump does not silently break QR capture.
 _LINK_URI_RE = re.compile(r"((?:sgnl://linkdevice|tsdevice:/)\?[^\s]+)")
-# A phone number, used to label the linked account from `listAccounts` output.
-_PHONE_RE = re.compile(r"\+[1-9]\d{6,14}")
+# Plain-text listAccounts lines and phone numbers in pairing diagnostics.
+_PHONE_RE = re.compile(r"\+[1-9][0-9]{6,14}")
+_ACCOUNT_RE = re.compile(r"Number:\s*(\+[1-9][0-9]{6,14})")
 
 _DEVICE_NAME = "Den"
-# The linked-state probe must stay fast so the handler never blocks; the link
-# itself runs off-thread.
+# Bound the initial account probe. Active QR polls use the worker snapshot.
 _LIST_ACCOUNTS_TIMEOUT_SECONDS = 5
 
 _GENERATING_DETAIL = "Generating pairing link…"
@@ -33,8 +33,9 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 Popen = Callable[..., subprocess.Popen[str]]
 
 
-def _redact_link_uris(text: str) -> str:
-    return _LINK_URI_RE.sub("[pairing link redacted]", text)
+def _redact_pairing_diagnostics(text: str) -> str:
+    text = _LINK_URI_RE.sub("[pairing link redacted]", text)
+    return _PHONE_RE.sub("[phone redacted]", text)
 
 
 def _error_state(detail: str) -> dict[str, Any]:
@@ -68,8 +69,8 @@ class LinkManager:
     ``pairing_status`` on an unlinked device spawns ``signal-cli link`` on a
     daemon thread, captures the ``sgnl://linkdevice`` URI from its stdout into a
     lock-protected snapshot, and leaves the process running. Subsequent calls
-    return the cached snapshot until the linked-state probe (``listAccounts``)
-    reports the account, at which point the state becomes ``ready``.
+    return the cached snapshot while the link is active. After a successful
+    link, the worker checks the account before reporting ``ready``.
     """
 
     def __init__(
@@ -86,36 +87,40 @@ class LinkManager:
         self._snapshot = _LinkSnapshot(state="awaiting_qr", detail=_GENERATING_DETAIL)
 
     def pairing_status(self) -> dict[str, Any]:
-        """Return the current setup_state envelope without ever blocking."""
-        try:
-            if not self._config.signal_cli_available:
-                return _error_state("signal-cli is not available")
+        """Return the current setup state and start linking when no account exists."""
+        if not self._config.signal_cli_available:
+            return _error_state("signal-cli is not available")
 
+        with self._lock:
+            if self._link_in_progress:
+                return self._snapshot.to_dict()
+            if self._snapshot.state == "error":
+                # Report a completed failure to the client before another poll can retry.
+                failure = self._snapshot
+                self._snapshot = _LinkSnapshot(state="awaiting_qr", detail=_GENERATING_DETAIL)
+                return failure.to_dict()
+            self._link_in_progress = True
+
+        try:
             account = self._check_already_linked()
             if account is not None:
-                snapshot = _LinkSnapshot(state="ready", detail=f"Linked to {account}")
-                with self._lock:
-                    self._snapshot = snapshot
-                    self._link_in_progress = False
-                return snapshot.to_dict()
-
+                ready = _LinkSnapshot(state="ready", detail=f"Linked to {account}")
+                self._complete_attempt(ready)
+                return ready.to_dict()
             with self._lock:
-                if self._link_in_progress:
-                    return self._snapshot.to_dict()
-                # Start a fresh background link attempt.
-                self._link_in_progress = True
-                self._snapshot = _LinkSnapshot(state="awaiting_qr", detail=_GENERATING_DETAIL)
-                snapshot = self._snapshot
-
+                snapshot = _LinkSnapshot(state="awaiting_qr", detail=_GENERATING_DETAIL)
+                self._snapshot = snapshot
             self._start_link_thread()
-            return snapshot.to_dict()
-        except Exception as exc:  # never raise out of the handler
-            detail = _redact_link_uris(str(exc)) or "unexpected error during Signal pairing"
+        except Exception as exc:
+            detail = _redact_pairing_diagnostics(str(exc)) or "Could not check Signal pairing"
             _log.debug("pairing_status failed: %s", detail)
+            ready_to_retry = _LinkSnapshot(state="awaiting_qr", detail=_GENERATING_DETAIL)
+            self._complete_attempt(ready_to_retry)
             return _error_state(detail)
+        return snapshot.to_dict()
 
     def _check_already_linked(self) -> str | None:
-        """Return the linked account label, or None if no account is linked."""
+        """Return the configured account or the first linked account if unset."""
         try:
             proc = self._runner(
                 [self._config.signal_cli_path, "listAccounts"],
@@ -124,18 +129,36 @@ class LinkManager:
                 timeout=_LIST_ACCOUNTS_TIMEOUT_SECONDS,
                 check=False,
             )
-        except (subprocess.SubprocessError, OSError) as exc:
-            _log.debug("listAccounts probe failed: %s", _redact_link_uris(str(exc)))
-            return None
+        except (subprocess.SubprocessError, OSError, UnicodeError):
+            raise RuntimeError(
+                "Could not check linked accounts with signal-cli listAccounts"
+            ) from None
+
         if proc.returncode != 0:
+            raise RuntimeError("Could not check linked accounts with signal-cli listAccounts")
+
+        lines = (proc.stdout or "").strip().splitlines()
+        if not lines:
             return None
-        output = (proc.stdout or "").strip()
-        if not output:
-            return None
-        match = _PHONE_RE.search(output)
-        if match is not None:
-            return match.group(0)
-        return self._config.signal_account or "this device"
+        accounts = [
+            match.group(1)
+            for line in lines
+            if (match := _ACCOUNT_RE.fullmatch(line.strip())) is not None
+        ]
+        if not accounts:
+            raise RuntimeError("signal-cli listAccounts returned an unexpected account list")
+
+        configured = self._config.signal_account
+        if configured is not None and configured not in accounts:
+            raise RuntimeError(
+                "SIGNAL_ACCOUNT is absent from signal-cli listAccounts. Check the account setting."
+            )
+        return configured or accounts[0]
+
+    def _complete_attempt(self, snapshot: _LinkSnapshot) -> None:
+        with self._lock:
+            self._snapshot = snapshot
+            self._link_in_progress = False
 
     def _start_link_thread(self) -> None:
         _log.info("starting Signal device link")
@@ -159,21 +182,18 @@ class LinkManager:
                 text=True,
             )
         except Exception as exc:
-            detail = _redact_link_uris(str(exc)) or "could not start Signal device link"
+            detail = _redact_pairing_diagnostics(str(exc)) or "could not start Signal device link"
             _log.warning("failed to start Signal device link: %s", detail)
-            with self._lock:
-                self._snapshot = _LinkSnapshot(state="error", detail=detail)
-                self._link_in_progress = False
+            self._complete_attempt(_LinkSnapshot(state="error", detail=detail))
             return
 
-        returncode = 1
         recent_lines = deque(maxlen=8)
         try:
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
                     stripped = raw_line.strip()
                     if stripped:
-                        recent_lines.append(_redact_link_uris(stripped))
+                        recent_lines.append(_redact_pairing_diagnostics(stripped))
                     uri = self._read_link_uri(raw_line)
                     if uri is None:
                         continue
@@ -186,32 +206,32 @@ class LinkManager:
                         )
             returncode = proc.wait()
         except Exception as exc:
-            detail = _redact_link_uris(str(exc)) or "Signal device link failed"
+            detail = _redact_pairing_diagnostics(str(exc)) or "Signal device link failed"
             _log.warning("Signal device link reading failed: %s", detail)
-            with self._lock:
-                self._snapshot = _LinkSnapshot(state="error", detail=detail)
-                self._link_in_progress = False
+            self._complete_attempt(_LinkSnapshot(state="error", detail=detail))
             return
 
         if returncode == 0:
-            account = self._check_already_linked()
+            try:
+                account = self._check_already_linked()
+            except RuntimeError as exc:
+                self._complete_attempt(_LinkSnapshot(state="error", detail=str(exc)))
+                return
+            if account is None:
+                self._complete_attempt(_LinkSnapshot(
+                    state="error",
+                    detail="No account appeared in signal-cli listAccounts after linking",
+                ))
+                return
             _log.info("Signal device link completed")
-            with self._lock:
-                self._snapshot = _LinkSnapshot(
-                    state="ready", detail=f"Linked to {account or 'this device'}"
-                )
-                self._link_in_progress = False
+            self._complete_attempt(_LinkSnapshot(state="ready", detail=f"Linked to {account}"))
         else:
-            tail = " | ".join(recent_lines)
-            _log.warning(
-                "Signal device link exited with status %s: %s", returncode, tail
+            tail = " | ".join(recent_lines)[:200]
+            _log.warning("Signal device link exited with status %s: %s", returncode, tail)
+            detail = f"Signal device link did not complete: {tail}" if tail else (
+                "Signal device link did not complete"
             )
-            detail = "Signal device link did not complete"
-            if tail:
-                detail = f"{detail}: {tail[:200]}"
-            with self._lock:
-                self._snapshot = _LinkSnapshot(state="error", detail=detail)
-                self._link_in_progress = False
+            self._complete_attempt(_LinkSnapshot(state="error", detail=detail))
 
     def _read_link_uri(self, line: str) -> str | None:
         match = _LINK_URI_RE.search(line)

@@ -92,6 +92,12 @@ def test_parse_timeout_seconds_invalid_falls_back():
     assert any("not-a-number" in str(warning.message) for warning in w)
 
 
+def test_parse_timeout_seconds_non_positive_falls_back():
+    for value in ("0", "-1"):
+        with pytest.warns(UserWarning, match="positive integer"):
+            assert _parse_timeout_seconds(value) == 30
+
+
 def test_load_config_bad_timeout_uses_default(tmp_path, monkeypatch):
     data_dir = tmp_path / "signal-data"
     data_dir.mkdir()
