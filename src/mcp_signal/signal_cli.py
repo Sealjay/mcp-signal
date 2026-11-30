@@ -28,11 +28,14 @@ def _redact_stderr(raw: str) -> str:
     return _PHONE_RE.sub("<phone_redacted>", truncated)
 
 
-def _validate_recipient(recipient: str) -> None:
-    if not (_E164_RE.match(recipient) or _UUID_RE.match(recipient)):
+def validate_recipient(recipient: str) -> None:
+    if not (_E164_RE.fullmatch(recipient) or _UUID_RE.fullmatch(recipient)):
         raise SignalCLIError(
             "Invalid recipient; expected E.164 (e.g. +441234567890) or a Signal service ID UUID"
         )
+
+
+_UNKNOWN_SEND = "Send outcome unknown. Check Signal before retrying to avoid duplicate messages."
 
 
 class SignalCLIError(ToolError):
@@ -65,44 +68,66 @@ class SignalCLIClient:
         }
         if params:
             request["params"] = params
-        proc = self._runner(
-            [self._config.signal_cli_path, "-a", self._config.signal_account, "jsonRpc"],
-            input=json.dumps(request) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=self._config.jsonrpc_timeout_seconds,
-            check=False,
-        )
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        try:
+            proc = self._runner(
+                [self._config.signal_cli_path, "-a", self._config.signal_account, "jsonRpc"],
+                input=json.dumps(request) + "\n",
+                capture_output=True,
+                text=True,
+                timeout=self._config.jsonrpc_timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout, failure = exc.stdout, "timed out"
+        except UnicodeDecodeError:
+            if method == "send":
+                raise SignalCLIError(_UNKNOWN_SEND) from None
+            raise SignalCLIError(f"signal-cli returned unreadable output for {method}") from None
+        except OSError as exc:
+            raise SignalCLIError("Could not start signal-cli") from exc
+        else:
+            stdout = proc.stdout
+            failure = f"exited with status {proc.returncode}" if proc.returncode else None
+
+        for line in (stdout or "").splitlines():
             try:
                 payload = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
             if not isinstance(payload, dict) or payload.get("id") != request_id:
                 continue
             if "error" in payload:
-                error = payload["error"]
-                message = error.get("message") if isinstance(error, dict) else str(error)
-                _log.debug("signal-cli RPC error: %s", message)
                 raise SignalCLIError("signal-cli operation failed")
             if "result" in payload:
-                if proc.returncode != 0:
+                if failure:
                     _log.warning(
-                        "signal-cli exited with status %s after returning a successful "
-                        "response for %s; do not retry the completed operation",
-                        proc.returncode, method,
+                        "signal-cli %s after returning a successful response for %s",
+                        failure,
+                        method,
                     )
                 return payload["result"]
-        if proc.returncode != 0:
+
+        if method == "send":
+            raise SignalCLIError(_UNKNOWN_SEND)
+        if failure == "timed out":
+            raise SignalCLIError(f"signal-cli timed out during {method}")
+        if failure:
             _log.debug("signal-cli stderr: %s", _redact_stderr(proc.stderr.strip()))
             raise SignalCLIError("signal-cli exited with a non-zero status")
         raise SignalCLIError(f"signal-cli returned no response for method {method}")
 
+    def _get_groups(self) -> list[dict[str, Any]]:
+        groups = self._rpc("listGroups")
+        if not isinstance(groups, list) or any(
+            not isinstance(group, dict)
+            or (group.get("name") is not None and not isinstance(group["name"], str))
+            for group in groups
+        ):
+            raise SignalCLIError("signal-cli returned invalid group data")
+        return groups
+
     def list_groups(self, *, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
-        groups = self._rpc("listGroups") or []
+        groups = self._get_groups()
         query_lower = query.strip().lower()
         rows = []
         for group in groups:
@@ -126,25 +151,44 @@ class SignalCLIClient:
     def find_group_matches(self, chat_name: str) -> list[dict[str, Any]]:
         target = chat_name.strip().casefold()
         return [
-            group
-            for group in self.list_groups(limit=10_000)
-            if group["name"].strip().casefold() == target
+            {"group_id": group.get("id")}
+            for group in self._get_groups()
+            if (group.get("name") or "").strip().casefold() == target
         ]
 
     def send_direct_message(self, recipient: str, message: str) -> dict[str, Any]:
         """Send to an E.164 number or an ACI UUID (signal-cli accepts both as recipient)."""
-        _validate_recipient(recipient)
-        result = self._rpc("send", {"recipient": [recipient], "message": message}) or {}
-        return {
-            "target_type": "direct",
-            "target": recipient,
-            "timestamp": result.get("timestamp"),
-        }
+        validate_recipient(recipient)
+        result = self._rpc("send", {"recipient": [recipient], "message": message})
+        return _send_result("direct", recipient, result)
 
     def send_group_message(self, group_id: str, message: str) -> dict[str, Any]:
-        result = self._rpc("send", {"groupId": group_id, "message": message}) or {}
-        return {
-            "target_type": "group",
-            "target": group_id,
-            "timestamp": result.get("timestamp"),
-        }
+        result = self._rpc("send", {"groupId": group_id, "message": message})
+        return _send_result("group", group_id, result)
+
+
+def _send_result(target_type: str, target: str, result: Any) -> dict[str, Any]:
+    if not isinstance(result, dict) or type(result.get("timestamp")) is not int:
+        raise SignalCLIError(_UNKNOWN_SEND)
+
+    outcomes = result.get("results", [])
+    if not isinstance(outcomes, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("type"), str) for row in outcomes
+    ):
+        raise SignalCLIError(_UNKNOWN_SEND)
+
+    submitted = sum(row["type"] == "SUCCESS" for row in outcomes)
+    failed = len(outcomes) - submitted
+    send_status = "submitted"
+    if failed:
+        send_status = "partial" if submitted else "failed"
+    response = {
+        "target_type": target_type,
+        "target": target,
+        "timestamp": result["timestamp"],
+        "send_status": send_status,
+    }
+    if outcomes:
+        response["submitted_recipient_count"] = submitted
+        response["failed_recipient_count"] = failed
+    return response

@@ -111,6 +111,58 @@ def test_rpc_missing_result_does_not_hide_process_failure():
         client.list_groups()
 
 
+def test_send_preserves_acknowledgement_and_limits_partial_result_details_after_timeout(caplog):
+    def runner(command, **kwargs):
+        request = json.loads(kwargs["input"])
+        payload = {
+            "id": request["id"],
+            "result": {
+                "timestamp": 12345,
+                "results": [
+                    {"type": "SUCCESS", "recipientAddress": "dummy-recipient"},
+                    {"type": "RATE_LIMIT_FAILURE", "token": "dummy-challenge"},
+                ],
+            },
+        }
+        raise subprocess.TimeoutExpired(command, 1, output=json.dumps(payload).encode())
+
+    cli = SignalCLIClient(make_config(), runner=runner)
+    assert cli.send_group_message("local-fixture-group", "Hello") == {
+        "target_type": "group",
+        "target": "local-fixture-group",
+        "timestamp": 12345,
+        "send_status": "partial",
+        "submitted_recipient_count": 1,
+        "failed_recipient_count": 1,
+    }
+    assert "timed out after returning a successful response" in caplog.text
+    assert "dummy-challenge" not in caplog.text
+
+
+def test_timeout_without_complete_acknowledgement_warns_before_retry():
+    def runner(command, **kwargs):
+        request = json.loads(kwargs["input"])
+        incomplete = json.dumps({"id": request["id"], "result": {"timestamp": 12345}})[:-1]
+        raise subprocess.TimeoutExpired(command, 1, output=incomplete.encode())
+
+    cli = SignalCLIClient(make_config(), runner=runner)
+    with pytest.raises(SignalCLIError, match="Send outcome unknown. Check Signal before retrying"):
+        cli.send_direct_message("+441234567890", "Hello")
+    with pytest.raises(SignalCLIError, match="timed out during listGroups"):
+        cli.list_groups()
+
+
+def test_unreadable_send_response_warns_before_retry():
+    def runner(command, **kwargs):
+        raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+
+    cli = SignalCLIClient(make_config(), runner=runner)
+    with pytest.raises(SignalCLIError, match="Send outcome unknown. Check Signal before retrying"):
+        cli.send_direct_message("+441234567890", "Hello")
+    with pytest.raises(SignalCLIError, match="unreadable output for listGroups"):
+        cli.list_groups()
+
+
 # --- stderr redaction ---
 
 def test_redact_stderr_removes_phone_numbers():

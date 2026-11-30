@@ -288,10 +288,15 @@ class DesktopReader:
 
     def find_direct_chat_matches(self, chat_name: str) -> list[dict[str, Any]]:
         target = chat_name.strip().casefold()
+        convos, contacts, _ = self._fetch_data()
         matches = []
-        for chat in self.list_chats(limit=10_000):
-            if chat["is_group"]:
+        for chat_id in convos:
+            contact = contacts.get(chat_id)
+            if not contact or contact.is_group:
                 continue
-            if chat["name"].strip().casefold() == target:
-                matches.append(chat)
+            name = contact.name or contact.number or "Unknown"
+            if name.strip().casefold() == target:
+                matches.append(
+                    {"name": name, "number": contact.number, "service_id": contact.serviceId}
+                )
         return matches
