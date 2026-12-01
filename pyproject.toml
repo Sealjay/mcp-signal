@@ -10,8 +10,8 @@ authors = [
 ]
 dependencies = [
     "cryptography==50.0.2",
-    "fastmcp==4.1.4",
-    "signal-export==3.9.3",
+    "fastmcp==4.2.6",
+    "signal-export==3.9.4",
 ]
 
 [project.scripts]
@@ -31,5 +31,5 @@ select = ["E", "F", "I", "UP"]
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
-    "ruff==0.17.3",
+    "ruff==0.17.6",
 ]
