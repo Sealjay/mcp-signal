@@ -9,9 +9,9 @@ authors = [
   { name = "Chris Lloyd-Jones" }
 ]
 dependencies = [
-    "cryptography==50.0.2",
-    "fastmcp==4.2.6",
-    "signal-export==3.9.4",
+    "cryptography==51.0.1",
+    "fastmcp==4.2.12",
+    "signal-export==3.9.5",
 ]
 
 [project.scripts]
@@ -31,5 +31,5 @@ select = ["E", "F", "I", "UP"]
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
 ]
